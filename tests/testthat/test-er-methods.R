@@ -102,12 +102,160 @@ test_that("er_simulate.ertte_model() rejects a vectorised tau", {
   )
 })
 
-test_that("er_summary.ertte_model() returns p_value/coefficients/glance", {
+test_that("er_summary.ertte_model() returns p_value/p_value_test/coefficients/glance", {
   mod <- ertte_aft(survival::Surv(time, event) ~ aucss, ertte_data)
   smm <- er_summary.ertte_model(mod)
-  expect_named(smm, c("p_value", "coefficients", "glance"))
+  expect_named(smm, c("p_value", "p_value_test", "coefficients", "glance"))
+  expect_equal(smm$p_value_test, "Wald")
+  expect_equal(smm$p_value, smm$coefficients$p_value[2])
   expect_equal(nrow(smm$coefficients), 2L)
   expect_equal(nrow(smm$glance), 1L)
+})
+
+test_that("er_summary.ertte_model() supports test = 'wald' and test = 'lrt' for ertte_aft", {
+  mod_full <- ertte_aft(survival::Surv(time, event) ~ aucss, ertte_data)
+  mod_null <- ertte_aft(survival::Surv(time, event) ~ 1, ertte_data)
+  ref_lrt <- stats::anova(mod_null, mod_full)[["Pr(>Chi)"]][2]
+
+  smm_wald <- er_summary.ertte_model(mod_full, test = "wald")
+  smm_lrt <- er_summary.ertte_model(mod_full, test = "lrt")
+
+  expect_equal(smm_wald$p_value_test, "Wald")
+  expect_equal(smm_wald$p_value, smm_wald$coefficients$p_value[2])
+  expect_equal(smm_lrt$p_value_test, "LRT")
+  expect_equal(smm_lrt$p_value, ref_lrt)
+  expect_identical(smm_lrt$coefficients, smm_wald$coefficients)
+  expect_identical(smm_lrt$glance, smm_wald$glance)
+
+  # With covariates, LRT drops only the first (exposure) term
+  mod_cov <- ertte_aft(survival::Surv(time, event) ~ aucss + sex, ertte_data)
+  mod_cov_noexp <- ertte_aft(survival::Surv(time, event) ~ sex, ertte_data)
+  ref_cov_lrt <- stats::anova(mod_cov_noexp, mod_cov)[["Pr(>Chi)"]][2]
+  smm_cov_lrt <- er_summary.ertte_model(mod_cov, test = "lrt")
+  expect_equal(smm_cov_lrt$p_value_test, "LRT")
+  expect_equal(smm_cov_lrt$p_value, ref_cov_lrt)
+
+  # Multi-level factor exposure gives joint LRT across levels
+  dat_fac <- ertte_data
+  dat_fac$dose_grp <- factor(dat_fac$dose)
+  mod_fac <- ertte_aft(survival::Surv(time, event) ~ dose_grp, dat_fac)
+  mod_fac0 <- ertte_aft(survival::Surv(time, event) ~ 1, dat_fac)
+  smm_fac_lrt <- er_summary.ertte_model(mod_fac, test = "lrt")
+  expect_equal(smm_fac_lrt$p_value_test, "LRT")
+  expect_equal(smm_fac_lrt$p_value, stats::anova(mod_fac0, mod_fac)[["Pr(>Chi)"]][2])
+})
+
+test_that("er_summary.ertte_model() supports ertte_coxph for both Wald and LRT", {
+  mod_cox <- ertte_coxph(survival::Surv(time, event) ~ aucss + sex, ertte_data)
+  mod_cox_noexp <- ertte_coxph(survival::Surv(time, event) ~ sex, ertte_data)
+  ref_lrt <- stats::anova(mod_cox_noexp, mod_cox)[["Pr(>|Chi|)"]][2]
+
+  smm_wald <- er_summary.ertte_model(mod_cox)
+  smm_lrt <- er_summary.ertte_model(mod_cox, test = "lrt")
+
+  expect_named(smm_wald, c("p_value", "p_value_test", "coefficients", "glance"))
+  expect_equal(smm_wald$p_value_test, "Wald")
+  expect_equal(smm_wald$p_value, smm_wald$coefficients$p_value[1])
+  expect_equal(smm_wald$glance$dist, "coxph")
+
+  expect_equal(smm_lrt$p_value_test, "LRT")
+  expect_equal(smm_lrt$p_value, ref_lrt)
+
+  # Preserves non-default ties method in LRT refit
+  mod_bres <- ertte_coxph(survival::Surv(time, event) ~ aucss, ertte_data, ties = "breslow")
+  mod_bres0 <- ertte_coxph(survival::Surv(time, event) ~ 1, ertte_data, ties = "breslow")
+  expect_equal(
+    er_summary.ertte_model(mod_bres, test = "lrt")$p_value,
+    stats::anova(mod_bres0, mod_bres)[["Pr(>|Chi|)"]][2]
+  )
+
+  # Null Cox model still returns NULL
+  mod_null <- ertte_coxph(survival::Surv(time, event) ~ 1, ertte_data)
+  expect_null(er_summary.ertte_model(mod_null))
+})
+
+test_that("er_summary.ertte_model() LRT matches anova() when exposure contains missing values", {
+  dat_na <- ertte_data
+  dat_na$aucss[1:5] <- NA
+  dat_cc <- dat_na[!is.na(dat_na$aucss), ]
+
+  mod_aft <- ertte_aft(survival::Surv(time, event) ~ aucss, dat_na)
+  ref_aft <- stats::anova(
+    ertte_aft(survival::Surv(time, event) ~ 1, dat_cc),
+    ertte_aft(survival::Surv(time, event) ~ aucss, dat_cc)
+  )[["Pr(>Chi)"]][2]
+  expect_equal(er_summary.ertte_model(mod_aft, test = "lrt")$p_value, ref_aft)
+
+  mod_cox <- ertte_coxph(survival::Surv(time, event) ~ aucss, dat_na)
+  ref_cox <- stats::anova(
+    ertte_coxph(survival::Surv(time, event) ~ 1, dat_cc),
+    ertte_coxph(survival::Surv(time, event) ~ aucss, dat_cc)
+  )[["Pr(>|Chi|)"]][2]
+  expect_equal(er_summary.ertte_model(mod_cox, test = "lrt")$p_value, ref_cox)
+})
+
+test_that("er_summary.ertte_model() drops exposure interactions under test = 'lrt'", {
+  mod_aft <- ertte_aft(survival::Surv(time, event) ~ aucss * sex, ertte_data)
+  mod_aft0 <- ertte_aft(survival::Surv(time, event) ~ sex, ertte_data)
+  ref_aft <- stats::anova(mod_aft0, mod_aft)[["Pr(>Chi)"]][2]
+  smm_aft <- er_summary.ertte_model(mod_aft, test = "lrt")
+  expect_equal(smm_aft$p_value_test, "LRT")
+  expect_equal(smm_aft$p_value, ref_aft)
+
+  mod_cox <- ertte_coxph(survival::Surv(time, event) ~ aucss * sex, ertte_data)
+  mod_cox0 <- ertte_coxph(survival::Surv(time, event) ~ sex, ertte_data)
+  ref_cox <- stats::anova(mod_cox0, mod_cox)[["Pr(>|Chi|)"]][2]
+  smm_cox <- er_summary.ertte_model(mod_cox, test = "lrt")
+  expect_equal(smm_cox$p_value_test, "LRT")
+  expect_equal(smm_cox$p_value, ref_cox)
+})
+
+test_that("er_summary.ertte_model() preserves fixed scale for ertte_aft under test = 'lrt'", {
+  mod_fix <- ertte_aft(survival::Surv(time, event) ~ aucss + sex, ertte_data, scale = 1)
+  mod_fix0 <- ertte_aft(survival::Surv(time, event) ~ sex, ertte_data, scale = 1)
+  ref_fix <- stats::anova(mod_fix0, mod_fix)[["Pr(>Chi)"]][2]
+  smm_fix <- er_summary.ertte_model(mod_fix, test = "lrt")
+  expect_equal(smm_fix$p_value_test, "LRT")
+  expect_equal(smm_fix$p_value, ref_fix)
+
+  mod_fix_single <- ertte_aft(survival::Surv(time, event) ~ aucss, ertte_data, scale = 1)
+  mod_fix_single0 <- ertte_aft(survival::Surv(time, event) ~ 1, ertte_data, scale = 1)
+  ref_single <- stats::anova(mod_fix_single0, mod_fix_single)[["Pr(>Chi)"]][2]
+  expect_equal(er_summary.ertte_model(mod_fix_single, test = "lrt")$p_value, ref_single)
+})
+
+test_that("er_summary.ertte_model() handles no-intercept ertte_aft under test = 'lrt'", {
+  mod_noint <- ertte_aft(survival::Surv(time, event) ~ 0 + aucss, ertte_data)
+  expect_equal(er_summary.ertte_model(mod_noint)$p_value_test, "Wald")
+  expect_error(
+    er_summary.ertte_model(mod_noint, test = "lrt"),
+    "no-intercept"
+  )
+
+  mod_noint_cov <- ertte_aft(survival::Surv(time, event) ~ 0 + aucss + sex, ertte_data)
+  mod_noint_cov0 <- ertte_aft(survival::Surv(time, event) ~ 0 + sex, ertte_data)
+  ref_noint <- stats::anova(mod_noint_cov0, mod_noint_cov)[["Pr(>Chi)"]][2]
+  expect_equal(er_summary.ertte_model(mod_noint_cov, test = "lrt")$p_value, ref_noint)
+})
+
+test_that("er_summary.ertte_model() skips leading strata() terms under test = 'lrt'", {
+  mod_cox <- ertte_coxph(survival::Surv(time, event) ~ survival::strata(sex) + aucss, ertte_data)
+  mod_cox0 <- ertte_coxph(survival::Surv(time, event) ~ survival::strata(sex), ertte_data)
+  ref_cox <- stats::anova(mod_cox0, mod_cox)[["Pr(>|Chi|)"]][2]
+  smm_cox <- er_summary.ertte_model(mod_cox, test = "lrt")
+  expect_equal(smm_cox$p_value_test, "LRT")
+  expect_equal(smm_cox$p_value, ref_cox)
+
+  mod_aft <- ertte_aft(survival::Surv(time, event) ~ survival::strata(sex) + aucss, ertte_data)
+  mod_aft0 <- ertte_aft(survival::Surv(time, event) ~ survival::strata(sex), ertte_data)
+  ref_aft <- stats::anova(mod_aft0, mod_aft)[["Pr(>Chi)"]][2]
+  expect_equal(er_summary.ertte_model(mod_aft, test = "lrt")$p_value, ref_aft)
+})
+
+test_that("er_summary.ertte_model() validates test and conf_level", {
+  mod <- ertte_aft(survival::Surv(time, event) ~ aucss, ertte_data)
+  expect_error(er_summary.ertte_model(mod, test = "score"), "wald")
+  expect_error(er_summary.ertte_model(mod, conf_level = 2), "conf_level")
 })
 
 test_that("ertte registers er_predict/er_simulate/er_summary with erplots, if installed", {

@@ -430,11 +430,14 @@ ertte_scm_history <- function(mod) {
 }
 
 .ertte_refit.ertte_aft <- function(mod, formula, data) {
+  if (isTRUE(mod$idf == 1) && !identical(mod$ertte$type, "exponential")) {
+    return(ertte_aft(formula = formula, data = data, dist = mod$ertte$type, scale = mod$scale))
+  }
   ertte_aft(formula = formula, data = data, dist = mod$ertte$type)
 }
 
 .ertte_refit.ertte_coxph <- function(mod, formula, data) {
-  ertte_coxph(formula = formula, data = data)
+  ertte_coxph(formula = formula, data = data, ties = mod$method %||% "efron")
 }
 
 .ertte_refit.default <- function(mod, formula, data) {

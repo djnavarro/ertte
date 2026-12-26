@@ -288,28 +288,12 @@ er_predict_survival.ertte_model <- function(model, newdata, time_grid, conf_leve
   out
 }
 
-er_summary.ertte_model <- function(model, conf_level = 0.95, ...) {
-  coefs <- summary(model)$table
-  if (is.null(coefs) || nrow(coefs) < 2) return(NULL)
+er_summary.ertte_model <- function(model, conf_level = 0.95, test = c("wald", "lrt"), ...) {
+  .ertte_check_conf_level(conf_level)
+  test <- rlang::arg_match(test)
 
-  # Wald intervals, matching ertte_predict()'s approach (a normal-quantile
-  # z-score applied to the standard error) rather than profile likelihood.
-  z_scale <- -stats::qnorm((1 - conf_level) / 2)
-  is_scale_row <- rownames(coefs) == "Log(scale)"
-  coefs <- coefs[!is_scale_row, , drop = FALSE]
-  estimate <- unname(coefs[, "Value"])
-  std_error <- unname(coefs[, "Std. Error"])
-  p_col <- grep("^p$", colnames(coefs))[1]
-
-  coefficients <- tibble::tibble(
-    term = rownames(coefs),
-    estimate = estimate,
-    std_error = std_error,
-    statistic = if (!is.na(p_col)) unname(coefs[, p_col - 1]) else NA_real_,
-    p_value = if (!is.na(p_col)) unname(coefs[, p_col]) else NA_real_,
-    conf_low = estimate - z_scale * std_error,
-    conf_high = estimate + z_scale * std_error,
-  )
+  coefficients <- .ertte_summary_coefficients(model, conf_level)
+  if (is.null(coefficients)) return(NULL)
 
   glance <- tibble::tibble(
     n = NROW(model$y),
@@ -321,13 +305,103 @@ er_summary.ertte_model <- function(model, conf_level = 0.95, ...) {
     converged = isTRUE(model$converged) || is.null(model$converged),
   )
 
-  p_value_slope <- if (nrow(coefficients) >= 2) coefficients$p_value[2] else NA_real_
+  p_value <- if (test == "lrt") {
+    .ertte_exposure_lrt_p(model)
+  } else {
+    slope_idx <- if ("(Intercept)" %in% coefficients$term) 2L else 1L
+    if (nrow(coefficients) >= slope_idx) coefficients$p_value[slope_idx] else NA_real_
+  }
 
   list(
-    p_value = p_value_slope,
+    p_value = p_value,
+    p_value_test = if (test == "lrt") "LRT" else "Wald",
     coefficients = coefficients,
     glance = glance
   )
+}
+
+.ertte_summary_coefficients <- function(model, conf_level) {
+  # Wald intervals, matching ertte_predict()'s approach (a normal-quantile
+  # z-score applied to the standard error) rather than profile likelihood.
+  z_scale <- -stats::qnorm((1 - conf_level) / 2)
+
+  if (inherits(model, "ertte_coxph")) {
+    coefs <- summary(model)$coefficients
+    if (is.null(coefs) || nrow(coefs) < 1L) return(NULL)
+    se_col <- if ("robust se" %in% colnames(coefs)) "robust se" else "se(coef)"
+    estimate <- unname(coefs[, "coef"])
+    std_error <- unname(coefs[, se_col])
+    statistic <- unname(coefs[, "z"])
+    p_val <- unname(coefs[, "Pr(>|z|)"])
+  } else {
+    coefs <- summary(model)$table
+    if (is.null(coefs) || nrow(coefs) < 2L) return(NULL)
+    is_scale_row <- rownames(coefs) == "Log(scale)"
+    coefs <- coefs[!is_scale_row, , drop = FALSE]
+    se_col <- if ("Std. Err" %in% colnames(coefs)) "Std. Err" else "Std. Error"
+    p_col <- grep("^p$", colnames(coefs))[1]
+    estimate <- unname(coefs[, "Value"])
+    std_error <- unname(coefs[, se_col])
+    statistic <- if (!is.na(p_col)) unname(coefs[, p_col - 1]) else NA_real_
+    p_val <- if (!is.na(p_col)) unname(coefs[, p_col]) else NA_real_
+  }
+
+  tibble::tibble(
+    term = rownames(coefs),
+    estimate = estimate,
+    std_error = std_error,
+    statistic = statistic,
+    p_value = p_val,
+    conf_low = estimate - z_scale * std_error,
+    conf_high = estimate + z_scale * std_error,
+  )
+}
+
+# Likelihood ratio test of the first non-strata/cluster RHS (exposure)
+# term and all interactions involving its variables against the reduced
+# model without them, refitting on the exact usable rows used by `model`
+# so `anova()` compares nested models on the same sample size.
+.ertte_exposure_lrt_p <- function(model) {
+  trm <- stats::terms(model)
+  term_labels <- attr(trm, "term.labels")
+  if (length(term_labels) == 0L) return(NA_real_)
+
+  factors <- attr(trm, "factors")
+  specials <- attr(trm, "specials")
+  skip_vars <- unique(unlist(specials[intersect(c("strata", "cluster"), names(specials))]))
+  skip_terms <- if (length(skip_vars) > 0L) {
+    which(colSums(factors[skip_vars, , drop = FALSE]) > 0L)
+  } else {
+    integer(0)
+  }
+  cand_terms <- setdiff(seq_len(ncol(factors)), skip_terms)
+  if (length(cand_terms) == 0L) return(NA_real_)
+
+  exp_idx <- cand_terms[1L]
+  exp_vars <- which(factors[, exp_idx] > 0L)
+  drop_idx <- which(colSums(factors[exp_vars, , drop = FALSE]) > 0L)
+
+  if (attr(trm, "intercept") == 0L && length(drop_idx) == length(term_labels)) {
+    rlang::abort(paste0(
+      "Cannot compute an LRT p-value for a no-intercept model with no ",
+      "remaining covariates after dropping the exposure term."
+    ))
+  }
+
+  dat <- model$data
+  if (is.null(dat)) {
+    rlang::abort("Cannot compute an LRT p-value because `model$data` is missing.")
+  }
+  if (!is.null(model$na.action) && length(model$na.action) > 0L) {
+    dat <- dat[-as.integer(model$na.action), , drop = FALSE]
+  }
+  trm_reduced <- stats::drop.terms(trm, drop_idx, keep.response = TRUE)
+  mod_reduced <- .ertte_refit(
+    model,
+    formula = stats::formula(trm_reduced),
+    data = dat
+  )
+  .ertte_anova_p(mod_reduced, model)
 }
 
 .onLoad <- function(libname, pkgname) {
